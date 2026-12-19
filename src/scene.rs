@@ -1195,6 +1195,8 @@ pub struct PaintNativeView {
     pub hitbox_id: HitboxId,
     /// Where the view is laid out, before clipping.
     pub bounds: Bounds<ScaledPixels>,
+    /// Corner radii of the punch-out, before clipping.
+    pub corner_radii: Corners<ScaledPixels>,
     /// The clip applied to the view.
     pub content_mask: ContentMask<ScaledPixels>,
     /// The color to show where the view has not caught up with these bounds,
@@ -1358,6 +1360,7 @@ mod tests {
             id: NativeViewId::for_test(1),
             hitbox_id: HitboxId::placeholder(),
             bounds: square(0.),
+            corner_radii: Corners::default(),
             content_mask: ContentMask { bounds: square(0.) },
             background: Hsla::default(),
         });
@@ -1378,6 +1381,7 @@ mod tests {
             id: NativeViewId::for_test(1),
             hitbox_id,
             bounds: square(x),
+            corner_radii: Corners::default(),
             content_mask: ContentMask { bounds: square(x) },
             background: Hsla::default(),
         };

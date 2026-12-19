@@ -8678,6 +8678,20 @@ impl AnyWindowHandle {
     }
 }
 
+#[cfg(target_os = "macos")]
+impl Window {
+    /// Borrows the AppKit content view backing this window, if present.
+    ///
+    /// The pointer is an `NSView` owned by the platform window. The caller must
+    /// use it on the main thread and must not release or move the view.
+    pub fn appkit_view(&self) -> Option<std::ptr::NonNull<std::ffi::c_void>> {
+        match HasWindowHandle::window_handle(self).ok()?.as_raw() {
+            raw_window_handle::RawWindowHandle::AppKit(handle) => Some(handle.ns_view),
+            _ => None,
+        }
+    }
+}
+
 impl HasWindowHandle for Window {
     fn window_handle(&self) -> Result<raw_window_handle::WindowHandle<'_>, HandleError> {
         self.platform_window.window_handle()

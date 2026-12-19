@@ -1,6 +1,6 @@
 use crate::{Action, KeyBinding, KeyDownEvent, PlatformInput};
 use crate::{
-    AnyWindowHandle, App, Bounds, Element, ElementId, FocusHandle, FocusId, Focusable,
+    AnyWindowHandle, App, Bounds, Corners, Element, ElementId, FocusHandle, FocusId, Focusable,
     GlobalElementId, Hitbox, HitboxBehavior, HitboxId, Hsla, InspectorElementId,
     InteractiveElement, IntoElement, LayoutId, PaintNativeView, ParentElement, Pixels, Point,
     Style, Styled, Window, div,
@@ -74,7 +74,7 @@ impl NativeViewId {
 /// nothing as an element of any other window, so showing the same platform
 /// view in another window takes dropping this handle and creating one there.
 #[derive(Clone)]
-pub struct NativeView(Rc<NativeViewState>);
+pub struct NativeView(Rc<NativeViewState>, Corners<Pixels>);
 
 pub(crate) struct NativeViewState {
     id: NativeViewId,
@@ -123,11 +123,20 @@ impl NativeView {
             _attachment: attachment,
         });
         window.native_views.push(Rc::downgrade(&state));
-        Ok(Self(state))
+        Ok(Self(state, Corners::default()))
     }
 }
 
 impl NativeView {
+    /// Shapes the renderer's punch-out to match an already rounded platform view.
+    ///
+    /// This does not change the platform view's shape, rectangular clipping, or
+    /// hit testing. The radii are in logical pixels and default to zero.
+    pub fn corner_radii(mut self, radii: Corners<Pixels>) -> Self {
+        self.1 = radii;
+        self
+    }
+
     /// Sets the color shown where the view has not caught up with its element.
     ///
     /// The platform moves the view through its own compositor, so for a frame
@@ -266,6 +275,7 @@ impl Element for NativeViewElement {
             id,
             hitbox_id: hitbox.id,
             bounds,
+            corner_radii: self.0.1.scale(window.scale_factor()),
             content_mask,
             background: self.0.0.background.get(),
         });
@@ -607,6 +617,32 @@ mod tests {
                     .map(|native_view| native_view.background)
                     .collect::<Vec<_>>();
                 assert_eq!(backgrounds, [Hsla::from(rgb(0x00ff00))]);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn native_view_corner_radii_are_carried_into_the_scene(cx: &mut TestAppContext) {
+        let window = open_window(cx);
+        cx.run_until_parked();
+        let radii = Corners::all(px(12.));
+        window
+            .update(cx, |view, window, cx| {
+                assert_eq!(
+                    window.rendered_frame.scene.native_views[0].corner_radii,
+                    Corners::default()
+                );
+                view.native_view = view.native_view.clone().corner_radii(radii);
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, _| {
+                assert_eq!(
+                    window.rendered_frame.scene.native_views[0].corner_radii,
+                    radii.scale(window.scale_factor())
+                );
             })
             .unwrap();
     }
