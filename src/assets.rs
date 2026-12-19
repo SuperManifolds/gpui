@@ -32,6 +32,43 @@ impl AssetSource for () {
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct ImageId(pub usize);
 
+impl ImageId {
+    fn next() -> Self {
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+        Self(NEXT_ID.fetch_add(1, SeqCst))
+    }
+}
+
+/// A single immutable BGRA image whose pixels the caller can discard after upload.
+///
+/// Keep the same `Arc` for repeated calls to [`crate::Window::paint_uploaded_image`].
+/// Each window can evict the image independently, even while the handle is live.
+#[derive(Debug)]
+pub struct UploadedImage {
+    id: ImageId,
+    size: Size<DevicePixels>,
+}
+
+impl UploadedImage {
+    /// Allocate an identity for an image of the given pixel dimensions.
+    pub fn new(size: Size<DevicePixels>) -> Self {
+        Self {
+            id: ImageId::next(),
+            size,
+        }
+    }
+
+    /// The image's identity in the atlas.
+    pub fn id(&self) -> ImageId {
+        self.id
+    }
+
+    /// The image's dimensions in device pixels.
+    pub fn size(&self) -> Size<DevicePixels> {
+        self.size
+    }
+}
+
 #[derive(PartialEq, Eq, Hash, Clone, Copy)]
 #[expect(missing_docs)]
 pub struct RenderImageParams {
@@ -59,10 +96,8 @@ impl Eq for RenderImage {}
 impl RenderImage {
     /// Create a new image from the given data.
     pub fn new(data: impl Into<SmallVec<[Frame; 1]>>) -> Self {
-        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
-
         Self {
-            id: ImageId(NEXT_ID.fetch_add(1, SeqCst)),
+            id: ImageId::next(),
             scale_factor: 1.0,
             data: data.into(),
         }

@@ -23,9 +23,9 @@ use crate::{
     SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription, SystemWindowTab,
     SystemWindowTabController, TabStopMap, Task, TextInputConfiguration, TextInputStateChange,
     TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
-    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
-    WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
+    Underline, UnderlineStyle, UploadedImage, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams,
+    WindowTextSystem, WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
@@ -1242,11 +1242,26 @@ struct InactiveTextureGroup {
     inactive_keys: Vec<RenderImageParams>,
 }
 
+#[derive(Clone, Copy)]
+enum ImageFrame<'a> {
+    Render(&'a Arc<RenderImage>, usize),
+    Uploaded(&'a Arc<UploadedImage>, Option<&'a [u8]>),
+}
+
+impl ImageFrame<'_> {
+    fn owner(self) -> Weak<dyn Send + Sync> {
+        match self {
+            Self::Render(data, _) => Arc::downgrade(data) as Weak<dyn Send + Sync>,
+            Self::Uploaded(data, _) => Arc::downgrade(data) as Weak<dyn Send + Sync>,
+        }
+    }
+}
+
 struct WindowImageAtlasCache {
     frame_counter: u64,
     max_inactive_bytes: usize,
     resident_tiles: FxHashMap<RenderImageParams, ResidentImageTile>,
-    live_images: FxHashMap<ImageId, std::sync::Weak<RenderImage>>,
+    live_images: FxHashMap<ImageId, Weak<dyn Send + Sync>>,
 }
 
 impl WindowImageAtlasCache {
@@ -1261,19 +1276,18 @@ impl WindowImageAtlasCache {
 
     fn record_painted(
         &mut self,
-        data: &Arc<RenderImage>,
-        frame_index: usize,
+        frame: ImageFrame<'_>,
+        params: RenderImageParams,
         texture_id: AtlasTextureId,
         bytes: usize,
     ) {
-        let params = RenderImageParams {
-            image_id: data.id,
-            frame_index,
-        };
         self.live_images
-            .entry(data.id)
-            .or_insert_with(|| Arc::downgrade(data));
-        let frame_count = data.frame_count();
+            .entry(params.image_id)
+            .or_insert_with(|| frame.owner());
+        let frame_count = match frame {
+            ImageFrame::Render(data, _) => data.frame_count(),
+            ImageFrame::Uploaded(_, _) => 1,
+        };
         let evict_when_inactive =
             frame_count > 1 && bytes.saturating_mul(frame_count) > self.max_inactive_bytes;
         self.resident_tiles.insert(
@@ -5923,37 +5937,97 @@ impl Window {
         frame_index: usize,
         grayscale: bool,
     ) -> Result<()> {
+        self.paint_image_frame(
+            bounds,
+            image_bounds,
+            corner_radii,
+            ImageFrame::Render(&data, frame_index),
+            grayscale,
+        )
+        .map(|_| ())
+    }
+
+    /// Paint a single-frame image with the same geometry as [`Self::paint_image`].
+    /// Call only during paint. Supply tightly packed BGRA8 pixels on first use.
+    /// A hit ignores their contents. Use a fresh handle for different contents.
+    ///
+    /// Returns `false` only when this window needs pixels and none were supplied.
+    /// In that case nothing was painted. Prepare pixels outside paint and redraw.
+    /// A fully clipped draw is a successful no-op and may not upload anything.
+    pub fn paint_uploaded_image(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        image_bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        image: Arc<UploadedImage>,
+        pixels: Option<&[u8]>,
+        grayscale: bool,
+    ) -> Result<bool> {
+        let size = image.size();
+        anyhow::ensure!(
+            size.width.0 > 0 && size.height.0 > 0,
+            "invalid image dimensions"
+        );
+        if let Some(pixels) = pixels {
+            let bytes = (size.width.0 as usize)
+                .checked_mul(size.height.0 as usize)
+                .and_then(|n| n.checked_mul(4));
+            anyhow::ensure!(bytes == Some(pixels.len()), "invalid BGRA image length");
+        }
+        self.paint_image_frame(
+            bounds,
+            image_bounds,
+            corner_radii,
+            ImageFrame::Uploaded(&image, pixels),
+            grayscale,
+        )
+    }
+
+    fn paint_image_frame(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        image_bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        frame: ImageFrame<'_>,
+        grayscale: bool,
+    ) -> Result<bool> {
         self.invalidator.debug_assert_paint();
 
         let visible_bounds = bounds.intersect(&image_bounds);
         if visible_bounds.size.width <= Pixels::ZERO || visible_bounds.size.height <= Pixels::ZERO {
-            return Ok(());
+            return Ok(true);
         }
         if image_bounds.size.width <= Pixels::ZERO || image_bounds.size.height <= Pixels::ZERO {
-            return Ok(());
+            return Ok(true);
         }
 
+        let (image_id, frame_index, frame_size) = match frame {
+            ImageFrame::Render(data, index) => (data.id, index, data.size(index)),
+            ImageFrame::Uploaded(image, _) => (image.id(), 0, image.size()),
+        };
         let params = RenderImageParams {
-            image_id: data.id,
+            image_id,
             frame_index,
         };
-        let frame_size = data.size(frame_index);
         let tile_bytes = (frame_size.width.0.max(0) as usize)
             .saturating_mul(frame_size.height.0.max(0) as usize)
             .saturating_mul(4);
 
-        let tile = self
-            .sprite_atlas
-            .get_or_insert_with(AtlasKey::from(params), &mut || {
-                Ok(Some((
-                    frame_size,
-                    Cow::Borrowed(
-                        data.as_bytes(frame_index)
-                            .expect("It's the caller's job to pass a valid frame index"),
-                    ),
-                )))
-            })?
-            .expect("Callback above only returns Some");
+        let Some(tile) =
+            self.sprite_atlas
+                .get_or_insert_with(AtlasKey::from(params), &mut || {
+                    let pixels = match frame {
+                        ImageFrame::Render(data, index) => Some(
+                            data.as_bytes(index)
+                                .expect("It's the caller's job to pass a valid frame index"),
+                        ),
+                        ImageFrame::Uploaded(_, pixels) => pixels,
+                    };
+                    Ok(pixels.map(|bytes| (frame_size, Cow::Borrowed(bytes))))
+                })?
+        else {
+            return Ok(false);
+        };
 
         let frame_bytes = if frame_size.width.0 > 512 || frame_size.height.0 > 512 {
             self.sprite_atlas
@@ -5965,7 +6039,7 @@ impl Window {
 
         self.next_frame.painted_images.push(params);
         self.image_atlas_cache
-            .record_painted(&data, frame_index, tile.texture_id, frame_bytes);
+            .record_painted(frame, params, tile.texture_id, frame_bytes);
 
         let visible_bounds_snapped = self.snap_bounds(visible_bounds);
 
@@ -6025,7 +6099,7 @@ impl Window {
             tile: sub_tile,
             opacity,
         });
-        Ok(())
+        Ok(true)
     }
 
     /// Paint a surface into the scene for the next frame at the current z-index.
@@ -11860,6 +11934,138 @@ mod tests {
         );
     }
 
+    #[derive(Default)]
+    struct UploadView {
+        image: Option<Arc<crate::UploadedImage>>,
+        pixels: Option<&'static [u8]>,
+        result: Rc<Cell<Option<bool>>>,
+    }
+
+    impl Render for UploadView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let image = self.image.clone();
+            let pixels = self.pixels;
+            let result = self.result.clone();
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    if let Some(image) = image {
+                        let painted = window.paint_uploaded_image(
+                            bounds,
+                            bounds,
+                            Corners::default(),
+                            image,
+                            pixels,
+                            false,
+                        );
+                        result.set(painted.ok());
+                    }
+                },
+            )
+            .size(px(8.))
+        }
+    }
+
+    fn draw_upload(
+        cx: &mut TestAppContext,
+        handle: crate::WindowHandle<UploadView>,
+        image: Option<&Arc<crate::UploadedImage>>,
+        pixels: Option<&'static [u8]>,
+    ) -> Option<bool> {
+        let result = handle
+            .update(cx, |view, _, cx| {
+                view.image = image.cloned();
+                view.pixels = pixels;
+                view.result.set(None);
+                cx.notify();
+                view.result.clone()
+            })
+            .unwrap();
+        cx.update_window(handle.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        result.get()
+    }
+
+    #[gpui::test]
+    fn uploaded_image_miss_hit_and_reupload(cx: &mut TestAppContext) {
+        let image = Arc::new(crate::UploadedImage::new(size(
+            DevicePixels(2),
+            DevicePixels(2),
+        )));
+        let a = cx.add_window(|_, _| UploadView::default());
+        let b = cx.add_window(|_, _| UploadView::default());
+        assert_ne!(image.id(), make_test_render_image(1, 2, 2).id);
+        assert_eq!(draw_upload(cx, a, Some(&image), None), Some(false));
+        assert_eq!(draw_upload(cx, a, Some(&image), Some(&[0; 15])), None);
+        assert_eq!(draw_upload(cx, a, Some(&image), Some(&[0; 17])), None);
+        a.update(cx, |_, window, _| {
+            assert!(!window.has_image_frame_atlas_entry(image.id(), 0));
+            assert!(window.rendered_frame.painted_images.is_empty());
+            assert!(window.image_atlas_cache.live_images.is_empty());
+        })
+        .unwrap();
+
+        assert_eq!(draw_upload(cx, a, Some(&image), Some(&[0; 16])), Some(true));
+        assert_eq!(draw_upload(cx, a, Some(&image), None), Some(true));
+        assert_eq!(draw_upload(cx, b, Some(&image), None), Some(false));
+        assert_eq!(draw_upload(cx, b, Some(&image), Some(&[0; 16])), Some(true));
+        a.update(cx, |_, window, _| {
+            // Simulate device loss without changing the window's residency records.
+            window
+                .sprite_atlas
+                .remove(&AtlasKey::Image(crate::RenderImageParams {
+                    image_id: image.id(),
+                    frame_index: 0,
+                }));
+        })
+        .unwrap();
+        assert_eq!(draw_upload(cx, a, Some(&image), None), Some(false));
+        assert_eq!(draw_upload(cx, a, Some(&image), Some(&[0; 16])), Some(true));
+        assert_eq!(draw_upload(cx, b, Some(&image), None), Some(true));
+    }
+
+    #[gpui::test]
+    fn uploaded_image_obeys_budget_and_last_owner(cx: &mut TestAppContext) {
+        let image = Arc::new(crate::UploadedImage::new(size(
+            DevicePixels(2),
+            DevicePixels(2),
+        )));
+        let id = image.id();
+        let handle = cx.add_window(|window, _| {
+            window.set_max_inactive_image_atlas_bytes(0);
+            UploadView::default()
+        });
+        assert_eq!(
+            draw_upload(cx, handle, Some(&image), Some(&[0; 16])),
+            Some(true)
+        );
+        draw_upload(cx, handle, None, None);
+        assert_eq!(draw_upload(cx, handle, Some(&image), None), Some(false));
+        handle
+            .update(cx, |_, window, _| {
+                window.set_max_inactive_image_atlas_bytes(1024)
+            })
+            .unwrap();
+        assert_eq!(
+            draw_upload(cx, handle, Some(&image), Some(&[0; 16])),
+            Some(true)
+        );
+        draw_upload(cx, handle, None, None);
+        assert!(
+            handle
+                .update(cx, |_, window, _| window.has_image_frame_atlas_entry(id, 0))
+                .unwrap()
+        );
+        drop(image);
+        cx.update(|_| {});
+        handle
+            .update(cx, |_, window, _| {
+                assert!(!window.has_image_frame_atlas_entry(id, 0));
+                assert!(!window.image_atlas_cache.live_images.contains_key(&id));
+            })
+            .unwrap();
+    }
+
     #[gpui::test]
     fn test_large_animated_image_evicts_inactive_frames(cx: &mut TestAppContext) {
         let animation = make_test_render_image(3, 16, 16);
@@ -12109,13 +12315,23 @@ mod tests {
         let tile_a = atlas
             .insert_image_on_texture(params_a, 0)
             .expect("tile a inserted");
-        cache.record_painted(&image_a, 0, tile_a.texture_id, 8 * 8 * 4);
+        cache.record_painted(
+            super::ImageFrame::Render(&image_a, 0),
+            params_a,
+            tile_a.texture_id,
+            8 * 8 * 4,
+        );
         cache.finish_frame(&atlas, &[params_a]);
 
         let tile_b = atlas
             .insert_image_on_texture(params_b, 1)
             .expect("tile b inserted");
-        cache.record_painted(&image_b, 0, tile_b.texture_id, 8 * 8 * 4);
+        cache.record_painted(
+            super::ImageFrame::Render(&image_b, 0),
+            params_b,
+            tile_b.texture_id,
+            8 * 8 * 4,
+        );
         cache.finish_frame(&atlas, &[params_b]);
 
         assert!(atlas.contains(&AtlasKey::from(params_a)));
